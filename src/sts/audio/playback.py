@@ -12,6 +12,7 @@ import numpy as np
 import sounddevice as sd
 import soxr
 
+from sts.audio.devices import release_stream
 from sts.config import AudioConfig
 from sts.log import vlog
 
@@ -41,6 +42,11 @@ class AudioPlayback:
         # It holds back a few ms at the end until flush() or the next clip.
         self._resampler: soxr.ResampleStream | None = None
         self._resampler_rates: tuple[int, int] | None = None
+        # The thread writing to the stream outside _lock (play()'s write loop,
+        # flush()), and a request for it to stop: the stream is never closed
+        # under a write in progress (see _close_stream).
+        self._writer: threading.Thread | None = None
+        self._stop_writing = False
 
     def _target_rate(self, requested: int) -> int:
         """The rate to actually open the stream at: `requested` if the output
@@ -80,17 +86,28 @@ class AudioPlayback:
             vlog("audio", f"output stream open on [{info['index']}] {info['name']} at {target} Hz{note}")
         return self._stream, target
 
+    WRITER_STOP_WAIT_S = 2.0
+
     def _close_stream(self) -> None:
+        """Call with _lock held. From another thread than the one writing
+        (Reset, re-initializing audio after a device error), the write in
+        progress is stopped first - at its next ~50 ms chunk - and waited
+        for: closing a stream mid-write has crashed PortAudio. A write stuck
+        in a dead device for over WRITER_STOP_WAIT_S is closed under anyway."""
         self._resampler = None
+        writer = self._writer
+        if writer is not None and writer is not threading.current_thread():
+            self._stop_writing = True
+            deadline = time.monotonic() + self.WRITER_STOP_WAIT_S
+            while self._writer is writer and time.monotonic() < deadline:
+                time.sleep(0.005)
+        self._stop_writing = False
         if self._stream is not None:
             stream, self._stream, self._stream_rate = self._stream, None, None
-            try:
-                stream.abort()
-                stream.close()
-            except Exception as exc:
-                # A stream that went bad (device gone, machine slept) can
-                # raise while being torn down; it's being discarded anyway,
-                # and a fresh one is opened on the next clip.
+            # A stream that went bad (device gone, machine slept) can raise
+            # while being torn down; it's closed regardless, and a fresh one
+            # is opened on the next clip.
+            if (exc := release_stream(stream)) is not None:
                 vlog("audio", f"output stream didn't close cleanly ({exc!r}); discarded anyway")
 
     def while_idle(self, fn, wait_s: float = 15.0) -> None:
@@ -185,23 +202,30 @@ class AudioPlayback:
                 samples = np.concatenate([np.zeros((int(pad * sample_rate), 1), dtype=np.float32), samples])
             if tail.size:
                 samples = np.concatenate([tail.reshape(-1, 1), samples])
+            self._writer = threading.current_thread()
         vlog("audio", f"playing {duration:.1f}s of speech" + (f" after a {pad:.1f}s pause" if pad > 0 else ""))
         chunk_frames = max(1, int(0.05 * sample_rate))
         ran_dry = 0  # times the sound card ran out mid-clip
-        for start in range(0, len(samples), chunk_frames):
-            if should_continue is not None and not should_continue():
-                with self._lock:
-                    self._scheduled_end = 0.0  # what got cut short isn't "queued" anymore
-                    self._resampler = None
-                vlog("audio", "playback cut short")
-                return
-            chunk = samples[start : start + chunk_frames] * self.cfg.volume
-            # The first write after a pause reports the silence before it as
-            # an underflow too; only one mid-clip is a stutter.
-            if stream.write(chunk) and start > 0:
-                ran_dry += 1
-            if on_chunk:
-                on_chunk(chunk)
+        try:
+            for start in range(0, len(samples), chunk_frames):
+                if self._stop_writing:
+                    vlog("audio", "playback cut short: the output stream is being closed")
+                    return  # _close_stream holds _lock, and resets what this would
+                if should_continue is not None and not should_continue():
+                    with self._lock:
+                        self._scheduled_end = 0.0  # what got cut short isn't "queued" anymore
+                        self._resampler = None
+                    vlog("audio", "playback cut short")
+                    return
+                chunk = samples[start : start + chunk_frames] * self.cfg.volume
+                # The first write after a pause reports the silence before it as
+                # an underflow too; only one mid-clip is a stutter.
+                if stream.write(chunk) and start > 0:
+                    ran_dry += 1
+                if on_chunk:
+                    on_chunk(chunk)
+        finally:
+            self._writer = None
         if ran_dry:
             print(f"[audio] the sound card ran out of speech {ran_dry} time(s) during a {duration:.1f}s piece "
                   "(stutter: playback wasn't fed in time)", flush=True)
@@ -247,8 +271,13 @@ class AudioPlayback:
         with self._lock:
             tail = self._take_resampler_tail()
             stream = self._stream
-        if tail.size and stream is not None:
+            if not (tail.size and stream is not None):
+                return
+            self._writer = threading.current_thread()
+        try:
             stream.write((tail * self.cfg.volume).reshape(-1, 1))
+        finally:
+            self._writer = None
 
     @property
     def holding_tail(self) -> bool:

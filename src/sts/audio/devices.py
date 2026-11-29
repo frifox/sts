@@ -3,6 +3,10 @@ device will open with the settings the pipeline needs before it is switched to."
 
 import sounddevice as sd
 
+# Streams released by release_stream, kept alive (see there).
+_released: list = []
+_RELEASED_KEPT = 32
+
 
 def describe_devices(input_device: int | None, output_device: int | None) -> dict:
     """Input and output devices (index + display name), the current selection
@@ -59,6 +63,34 @@ def check_output(device: int | None, sample_rate: int) -> None:
     except Exception:
         info = sd.query_devices(device, "output")
         sd.check_output_settings(device=device, channels=1, samplerate=info["default_samplerate"], dtype="float32")
+
+
+def release_stream(stream) -> Exception | None:
+    """Stops and closes a PortAudio stream that's being discarded - and keeps
+    the Python object anyway. Returns what went wrong, if anything (closing
+    goes ahead regardless).
+
+    A stream's callback lives in its Python object (sounddevice's cffi
+    closure), and nothing closes the PortAudio stream when the object is
+    dropped. After an audio hardware error, stopping one has failed - and
+    with the close skipped and the object dropped, CoreAudio called the
+    freed callback on its next input cycle: a segfault (EXC_BAD_ACCESS in
+    AdaptingInputOnlyProcess -> ffi_closure). So it's always closed, and the
+    object kept, in case CoreAudio calls it once more on its way out."""
+    error = None
+    try:
+        # Drops what's buffered (unlike stop(), doesn't wait for it to play
+        # out); its own error - say, already stopped - doesn't matter.
+        stream.abort()
+    except Exception:
+        pass
+    try:
+        stream.close(ignore_errors=False)
+    except Exception as exc:
+        error = exc
+    _released.append(stream)
+    del _released[:-_RELEASED_KEPT]
+    return error
 
 
 def reinitialize_audio_system() -> None:

@@ -8,6 +8,7 @@ import numpy as np
 import sounddevice as sd
 from scipy.signal import resample_poly
 
+from sts.audio.devices import release_stream
 from sts.audio.permission import DENIED_MESSAGE, is_blocked, mic_permission, open_mic_settings
 from sts.config import AudioConfig
 from sts.log import vlog
@@ -171,7 +172,11 @@ class AudioCapture:
             dtype="float32",
             callback=self._callback,
         )
-        stream.start()
+        try:
+            stream.start()
+        except Exception:
+            release_stream(stream)  # opened, with its callback registered: never just dropped
+            raise
         return stream
 
     def start(self) -> None:
@@ -280,13 +285,9 @@ class AudioCapture:
             self._resample_thread = None
         if self._stream is not None:
             stream, self._stream = self._stream, None
-            try:
-                stream.stop()
-                stream.close()
-            except Exception as exc:
-                # A stream whose device vanished (or that the machine slept
-                # under) can raise while being torn down - it's being thrown
-                # away regardless, and this is also how it's cleaned up before
-                # the audio system is re-initialized.
+            # A stream whose device vanished (or that the machine slept under)
+            # can raise while being torn down - it's closed regardless, and this
+            # is also how it's cleaned up before the audio system is re-initialized.
+            if (exc := release_stream(stream)) is not None:
                 vlog("audio", f"input stream didn't close cleanly ({exc!r}); discarded anyway")
             vlog("audio", "stopped listening")

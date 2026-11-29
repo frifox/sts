@@ -36,8 +36,8 @@ class _StubOutputStream:
     def abort(self):
         pass
 
-    def close(self):
-        pass
+    def close(self, ignore_errors=True):
+        self.closed = True
 
     def write(self, samples):
         self.written.append(samples.copy())
