@@ -3,6 +3,10 @@
 Status: plan, no code yet. Updated 2026-12-06. Background research:
 [native-swift-refactor.md](native-swift-refactor.md).
 
+The Swift app lives in its own folder, `~/projects-swift/live-translate`,
+not in this repository. This repository (`sts`) stays the Python app and the
+specification the Swift app is ported from.
+
 ## Goal
 
 A native macOS app written in Swift: native UI, native audio, no web server.
