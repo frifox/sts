@@ -1,6 +1,8 @@
 # Research: Live Translate as a native macOS Swift app
 
-Status: research only, nothing built. Written 2026-12-06.
+Status: research only, nothing built. Written 2026-12-06. See also
+[hybrid-swift-python.md](hybrid-swift-python.md): a Swift app with Python
+model workers.
 
 The goal: replace the Python backend and the HTTP caption page with one native
 macOS app: Swift throughout, a native UI, and MLX for all three models.
