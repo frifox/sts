@@ -39,28 +39,44 @@ is removed. When the last one is gone, the app stops carrying Python.
 | MADLAD-10B bf16 | `speech-swift`'s translator: right architecture, but its loader takes only int8/int4 weights, and 10B weights aren't published | Nothing ready: `mlx-examples/t5` would need adapting | **Swift**, if a small loader change gives bf16 that matches today's output. Otherwise Python |
 | Qwen3-TTS | `speech-swift` and `mlx-audio-swift`, both ports of the Python one | `mlx-audio`, the engine in use now | **Python** |
 
-## Where the logic lives
+## Where the logic lives: three layers
 
-Engines do as little as possible: they run the model and nothing else.
-Everything that isn't the model is written in Swift from the start. This
-avoids writing it twice, once in a Python engine and again when that engine
-moves to Swift.
+Most of what makes today's voice and translation good isn't the model. It's
+the fixes built around it: the stall and ramble cut-offs, pacing, level and
+tone matching, and so on. Those fixes either make a particular model work
+better or work around its bugs. Another model may need different fixes, or
+none. So they belong to the model they fix, not to the pipeline. And they're
+written in Swift, so they survive when a model's engine moves from Python to
+Swift.
 
-| Part | Where |
+| Layer | What it holds | Language |
+|---|---|---|
+| **App** | Everything that's true whatever the model: UI, audio devices, input and output, catch-up speed, the caption, translation and voice pipelines and their queues, backlog skipping, voice states, caption timing and finalizing, Bible verses, the glossary's terms, the voice library's storage, settings, model versions and downloads | Swift |
+| **Model adapter**, one per model | That model's fixes and improvements: how its input is prepared, how its output is checked and corrected, and when it is stopped. Each fix is a named, separate piece that can be switched on or off and tested | Swift |
+| **Engine**, one per model | Runs the model, nothing else: audio → tokens with times, text → text, text + voice prompt → streamed audio, plus cancel | Swift (MLX Swift) or Python (a worker) |
+
+Today's fixes, by the model they belong to (all from `src/sts`):
+
+| Model adapter | Fixes it starts with |
 |---|---|
-| UI: operator window, audience window on a second display | Swift (SwiftUI) |
-| Audio input and output, devices, catch-up speed | Swift (`AVAudioEngine`, Core Audio) |
-| Captions: timing, finalizing, text cleaning, Bible verses | Swift |
-| Translation: sentence handling, glossary placeholders, repetition guard | Swift |
-| Voice: queue, backlog skipping, voice states, stall and ramble cut-offs, pace history, level and tone matching, voice library and cloning workflow | Swift |
-| Settings, model versions, downloads and Update buttons | Swift |
-| Running a model: audio → words with times, text → translation, text + voice → streamed audio | The engine (Swift or Python) |
+| Qwen3-TTS | Hold and release of streamed audio; stall and ramble cut-offs; pace history; level and tone matching; the English-reference bridge and accent donor for Russian voices; how the voice-cloning prompt is built; number spelling |
+| MADLAD-400-10B | Glossary placeholders (how terms are protected so MADLAD keeps them); the repetition guard and mangled-placeholder check; sentence splitting before translation (it drops or invents text in long input); fixed translations for short replies it would otherwise turn into an invented sentence |
+| GigaAM-v4 | Turning tokens into words with times; text cleaning that is specific to its output. Today's v3 fixes are checked against v4 on the reference set; a fix v4 doesn't need is not carried over |
 
-The current Python app (`src/sts`) and its tests are the specification for
-the Swift port. Where a part is tied closely to the model (for example how
-`qwen3.py` builds the voice-cloning prompt, or the English-reference bridge
-for Russian voices), the plan's first step decides which side of the line it
-falls on.
+How the layers work together:
+
+- The app calls a model only through its adapter. The adapter calls the
+  engine.
+- To make its checks, an adapter needs to see the model's output as it's
+  produced, and be able to stop it. So every engine, Swift or Python, streams
+  its output and accepts cancel.
+- **A new model** gets a new adapter that starts empty. A fix from another
+  model is added only if testing shows the same problem. Nothing in the app
+  layer assumes a fix exists.
+- **Changing a model's engine** (Python → Swift) keeps its adapter. Each fix
+  is checked again against the reference set: some fixes work around a bug in
+  one engine, not in the model, and may no longer be needed. Those are
+  removed.
 
 ## How the app talks to a Python engine
 
@@ -81,8 +97,9 @@ falls on.
 
 - Write down the three engine interfaces (recognize, translate, synthesize)
   and the worker message protocol.
-- Decide which voice and translation logic is model-specific (it stays in the
-  engine) and which isn't (it moves to Swift).
+- Sort today's logic into the three layers: list every fix in `src/sts` with
+  the model it belongs to, what it fixes, and whether it's a model problem or
+  an engine bug.
 - Record a **reference set** from today's app on real sermon audio: captions
   with word times, translations, and voice output for a few voices. Every
   engine, Swift or Python, is measured against it, and so is every later
@@ -107,10 +124,11 @@ estimates below or change them.
 
 ### 3. App core in Swift (3–4 weeks)
 
-Audio input and output, the caption pipeline, translation handling, the voice
-pipeline (all the Swift-side logic from the table above), settings and model
-versions. It runs against the engines from step 2 and is tested against the
-reference set and ports of today's tests.
+Audio input and output, the caption, translation and voice pipelines,
+settings and model versions (the app layer), and the three model adapters
+with today's fixes. It runs against the engines from step 2 and is tested
+against the reference set and ports of today's tests. Each fix is tested on
+its own: with it on, and with it off, to show it still helps.
 
 ### 4. UI (2–3 weeks)
 
@@ -135,7 +153,9 @@ A Python engine is replaced when a Swift engine for the same model:
 2. is at least as fast, and
 3. has run the full pipeline for a real service without problems.
 
-Then the Python engine is deleted. When none are left, the bundled Python and
+The model's adapter stays. Its fixes are rechecked with the new engine, and
+any that only worked around the old engine are removed. Then the Python
+engine is deleted. When none are left, the bundled Python and
 the worker protocol go too.
 
 Candidates, most likely first: Qwen3-TTS (two Swift ports exist), then
@@ -151,4 +171,5 @@ enough.
 - Minimum macOS version: 14 with MLX Swift alone, 15 if `speech-swift` is
   used.
 - MADLAD's starting engine: decided by the bf16 spike in step 2.
-- Where exactly the line falls for model-specific voice logic: step 1.
+- Which of today's fixes are model problems and which are engine bugs:
+  step 1.
