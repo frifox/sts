@@ -1,157 +1,154 @@
-# Research: Swift app with Python model workers
+# Plan: a native Swift app with Swift and Python model engines
 
-Status: research only, nothing built. Written 2026-12-06. Follows
-[native-swift-refactor.md](native-swift-refactor.md), which looked at Swift
-for everything.
+Status: plan, no code yet. Updated 2026-12-06. Background research:
+[native-swift-refactor.md](native-swift-refactor.md).
 
-The idea: **Swift is the app**. It owns the UI, audio in and out, captions,
-playback and settings. **Python runs only the models**, wherever Python has
-the newest or best-quality version of a model. The three models stay
-GigaAM-v4, MADLAD-400-10B and Qwen3-TTS, all on MLX.
+## Goal
 
-## Why a hybrid
+A native macOS app written in Swift: native UI, native audio, no web server.
+Three models, all on MLX:
 
-New models and their improvements reach Python first:
+- Speech recognition: **GigaAM-v4**
+- Translation: **MADLAD-400-10B-MT**, at **full precision (bf16)**
+- Voice: **Qwen3-TTS** (Base for cloning, CustomVoice for the presets)
 
-| Model | Python on MLX | Swift on MLX |
-|---|---|---|
-| GigaAM-v4 | `aystream/gigaam-mlx`, a port that matches the original's output | None (v3 only) |
-| Qwen3-TTS | `mlx-audio`, the engine in use now and the reference others port from. Our 956-line `qwen3.py` voice logic is built on it | `speech-swift` / `mlx-audio-swift`: ports that follow it, with fewer options |
-| MADLAD-400-10B | No ready package. `mlx-examples/t5` can convert T5 models but doesn't list MADLAD; the published MLX builds are 3B, quantized | `speech-swift`'s `MADLADTranslation` (3B weights published, 10B needs converting) |
+Each model runs on one of two **engine types**:
 
-So a fully Swift app either waits for ports or ports the models itself, and
-our voice logic has to be rewritten. A hybrid keeps today's quality from day
-one and moves a model to Swift only when a Swift version is as good.
+- **Swift engine**: the model on MLX Swift, inside the app. The target for
+  every model, because it integrates best.
+- **Python engine**: the model on MLX in Python, in a worker process the app
+  runs. Used only while no Swift version of that model matches it.
 
-This is the current app turned inside out. Today `src-mac` is a thin Swift
-window (981 lines) around Python, which does everything, with a web page as
-its UI. In the hybrid, Swift does everything except call the models.
+Once a model's Swift engine is as good as its Python engine, the Python engine
+is removed. When the last one is gone, the app stops carrying Python.
 
-## How Swift and Python talk
+## Decisions made (2026-12-06)
 
-**Recommended: separate processes.** One Python worker process per model,
-started and supervised by the app.
-
-- This is already how sts runs today (`src/sts/worker.py`, `StageProcess`):
-  each model stage has its own process. On an M5 Max this was measured to
-  make captions update 30× faster with everything running, because each
-  process gets its own GPU queue and its own GIL.
-- If a worker crashes, the app keeps running: it shows "Voice restarting",
-  starts the worker again and carries on. In-process, the same fault would
-  take down the UI, like the segfault fixed in 04e24dc1.
-- Each worker has its own Python packages. That matters: GigaAM-v4's original
-  release asks for `transformers<5` and `mlx-audio` needs `>=5`.
-- MLX in Python and MLX in Swift never share a process. Nothing published
-  shows the two running in one process, and the two builds of MLX's GPU code
-  (`mlx.metallib`) could clash.
-
-**The link: a pipe, with small binary messages.** The app starts
-`python -m sts.worker_server <model>` and talks over its stdin/stdout. Each
-message is a length-prefixed frame: a small JSON header plus raw audio as
-float32 bytes when there is audio. stderr goes to the app's console as today.
-
-| Request (Swift → Python) | Replies (Python → Swift) |
+| Decision | Consequence |
 |---|---|
-| `load` (model, revision, settings) | `progress` (download/loading) …, then `ready` or `error` |
-| `transcribe` (16 kHz audio) | `words` (text with start and end times) |
-| `translate` (text, glossary) | `translation` |
-| `synthesize` (id, text, voice, pace) | `audio` pieces as they're generated …, then `done` (or `dropped`: stall/ramble cut) |
-| `cancel` (id) | stops after the current piece |
-| `clone_voice` (audio, name) | `voice` |
+| No phone listeners | No HTTP server, caption page, WebSockets or HTTPS certificates. No browser microphone: audio comes only from the Mac's own input devices. No remote control from another device |
+| Listening may come back later | Through a dedicated app or a bare HTTP server for the output only. The design keeps one place where the finished output (captions + voice audio) passes, so a later server or app can tap it without touching the pipeline |
+| MADLAD at full precision | bf16 weights, ~21 GB, the same as today. No int8/int4. Total model memory ≈ 27 GB, the same Macs as today |
+| Python engine removed once Swift has the model | Each model sits behind one Swift interface, with interchangeable engines. Both engines exist side by side only during development, for comparing them. A release ships one engine per model |
 
-The data is small: a second of 16 kHz audio is 64 KB, and a second of 24 kHz
-voice is 96 KB. Passing it through a pipe costs well under a millisecond,
-next to hundreds of milliseconds of model time.
+## Starting engines
 
-Alternatives considered:
+| Model | Swift on MLX today | Python on MLX today | Start with |
+|---|---|---|---|
+| GigaAM-v4 | Nothing (Swift code exists for v3 only) | `aystream/gigaam-mlx`, matches the original's output | **Python** |
+| MADLAD-10B bf16 | `speech-swift`'s translator: right architecture, but its loader takes only int8/int4 weights, and 10B weights aren't published | Nothing ready: `mlx-examples/t5` would need adapting | **Swift**, if a small loader change gives bf16 that matches today's output. Otherwise Python |
+| Qwen3-TTS | `speech-swift` and `mlx-audio-swift`, both ports of the Python one | `mlx-audio`, the engine in use now | **Python** |
 
-- **Python inside the app process** (PythonKit or Python's C API): one GIL
-  for all models, no crash isolation, and the GPU-sharing problem
-  `worker.py` was written to solve comes back. Rejected.
-- **XPC**, Apple's own inter-process messaging: native in Swift, but Python
-  has no maintained XPC binding. It would need a Swift helper that launches
-  Python anyway, so it adds a layer without removing the pipe.
-- **gRPC or HTTP on localhost**: works, but brings back a server and adds
-  dependencies to both sides for what is one parent and its child processes.
+## Where the logic lives
 
-## What runs where
+Engines do as little as possible: they run the model and nothing else.
+Everything that isn't the model is written in Swift from the start. This
+avoids writing it twice, once in a Python engine and again when that engine
+moves to Swift.
 
-| Part | Where | Notes |
-|---|---|---|
-| UI: operator window, audience window | Swift (SwiftUI) | Replaces `index.html` |
-| Audio devices, capture, playback, catch-up speed | Swift (`AVAudioEngine`, Core Audio) | Replaces PortAudio and its failure modes |
-| Caption timing, finalizing, text cleaning, glossary, Bible verses | Swift | ~1,000 lines to port |
-| Pipeline: queues, backlog skipping, voice states | Swift | Port of `pipeline.py` |
-| Settings, model versions and Update buttons | Swift | Downloads can stay in Python (`huggingface_hub`) or move to Swift |
-| GigaAM-v4 | **Python** worker (`gigaam-mlx`) | Swift later, if a Swift port appears or we write one |
-| MADLAD-400-10B | **Python or Swift**, decided by a quality test (below) | |
-| Qwen3-TTS and our voice logic (hold/release, stall and ramble checks, pace, level and tone matching, English bridge, voice library, cloning) | **Python** worker (`mlx-audio` + `qwen3.py`) | Stays exactly as it is now |
+| Part | Where |
+|---|---|
+| UI: operator window, audience window on a second display | Swift (SwiftUI) |
+| Audio input and output, devices, catch-up speed | Swift (`AVAudioEngine`, Core Audio) |
+| Captions: timing, finalizing, text cleaning, Bible verses | Swift |
+| Translation: sentence handling, glossary placeholders, repetition guard | Swift |
+| Voice: queue, backlog skipping, voice states, stall and ramble cut-offs, pace history, level and tone matching, voice library and cloning workflow | Swift |
+| Settings, model versions, downloads and Update buttons | Swift |
+| Running a model: audio → words with times, text → translation, text + voice → streamed audio | The engine (Swift or Python) |
 
-Each model sits behind a Swift protocol (`SpeechRecognizer`, `Translator`,
-`VoiceSynthesizer`) with a Python-backed implementation. A Swift-native
-implementation can replace one later, per model, without touching the rest
-of the app.
+The current Python app (`src/sts`) and its tests are the specification for
+the Swift port. Where a part is tied closely to the model (for example how
+`qwen3.py` builds the voice-cloning prompt, or the English-reference bridge
+for Russian voices), the plan's first step decides which side of the line it
+falls on.
 
-### MADLAD: Python or Swift?
+## How the app talks to a Python engine
 
-For best quality, run the 10B model **unquantized (bf16, ~21 GB)**, as today
-on PyTorch. On MLX:
+- One worker process per Python engine, started and supervised by the app,
+  as sts already does today (`src/sts/worker.py`). Each process gets its own
+  GPU queue. A crash restarts the worker; it doesn't take down the app.
+- Messages over the worker's stdin/stdout: length-prefixed frames, a small
+  JSON header plus raw float32 audio. The worker's stderr goes to the app's
+  log.
+- Messages: `load` (with download and loading progress), `transcribe`,
+  `translate`, `synthesize` (audio streamed back in pieces), `cancel`.
+- The bundled Python holds MLX and the model packages only: no PyTorch, no
+  web server.
 
-- **Swift**, `speech-swift`: loads int8 and int4 only. bf16 would need a small
-  change to its loader. Quantized runs are cheaper: int8 ≈ 11 GB.
-- **Python**: adapt `mlx-examples/t5` to MADLAD's checkpoint layout. It has
-  the same T5 architecture, and MLX loads bf16 directly.
+## The plan
 
-Either way: convert the 10B weights once, then compare bf16 and int8 against
-today's PyTorch output on real sermon text. Keep the glossary placeholders
-and the repetition guard from `translate/translator.py`. If int8 holds up,
-Swift is the simpler choice and saves ~10 GB of memory.
+### 1. Specification and references (about 1 week)
 
-## Packaging
+- Write down the three engine interfaces (recognize, translate, synthesize)
+  and the worker message protocol.
+- Decide which voice and translation logic is model-specific (it stays in the
+  engine) and which isn't (it moves to Swift).
+- Record a **reference set** from today's app on real sermon audio: captions
+  with word times, translations, and voice output for a few voices. Every
+  engine, Swift or Python, is measured against it, and so is every later
+  switch of an engine from Python to Swift.
 
-The app still carries a Python, built the same way as now
-(python-build-standalone, see `src-mac/README.md`). But with PyTorch gone
-(every model on MLX, no XTTS or Drama 3), its Python shrinks: PyTorch is most
-of the current ~1.6 GB build. Need to check that `gigaam-mlx`'s preprocessing
-doesn't pull PyTorch back in.
+### 2. Engine spikes (2–3 weeks, the three in parallel)
 
-- The build becomes `xcodebuild` for the app plus the existing Python step.
-- Signing and notarizing: unchanged; `sign_app.py` already signs every binary
-  in the bundled Python.
-- The caption page and its FastAPI server go away, unless phone listeners
-  stay (see "The HTTP question" in the first document).
+- **Qwen3-TTS, Python:** a worker running today's synthesizer, and a Swift
+  command-line client that plays its stream and cancels mid-sentence. Proves
+  the protocol, streaming and cancelling.
+- **GigaAM-v4, Python:** word times from the MLX port; compare v4 with
+  today's v3 on the reference set. Check whether its preprocessing needs
+  PyTorch; if it does, find an MLX replacement.
+- **MADLAD-10B bf16:** convert the weights once. Try the Swift engine first
+  (`speech-swift` with bf16 loading); fall back to Python if it can't match.
+  Compare against today's PyTorch output on the reference set, and measure
+  speed: a sentence should translate in about the same time as today
+  (~1.2 s).
 
-## Compared with all-Swift
+At the end: each model has a working engine, and the spikes confirm the time
+estimates below or change them.
 
-| | Hybrid | All Swift |
-|---|---|---|
-| Model quality on day one | Same as today | Depends on ports; GigaAM-v4 must be written |
-| Newest model versions | As soon as Python has them | When ported |
-| Voice logic | Kept as is | Rewritten (~1,000 lines) |
-| App size | ~300–500 MB (estimate) | ~50 MB |
-| Moving parts | Two languages, worker processes, a message protocol | One language, one process |
-| Crash isolation | Per model | One process; a fault kills the app |
-| Effort | About 6–9 weeks | About 2–3 months |
+### 3. App core in Swift (3–4 weeks)
 
-The hybrid is also a path to all-Swift: each model can move to Swift on its
-own when a Swift version is at least as good.
+Audio input and output, the caption pipeline, translation handling, the voice
+pipeline (all the Swift-side logic from the table above), settings and model
+versions. It runs against the engines from step 2 and is tested against the
+reference set and ports of today's tests.
 
-## A possible plan
+### 4. UI (2–3 weeks)
 
-1. **Protocol and one worker (1 week):** `sts.worker_server` in Python
-   exposing today's Qwen3 synthesizer over the pipe; a Swift command-line
-   client that plays its output. This proves the streaming and cancel paths.
-2. **Model spikes (1–2 weeks, in parallel):** GigaAM-v4 MLX with word times in
-   a worker; MADLAD-10B converted to MLX, bf16 vs int8 vs today's output.
-3. **Swift app (4–6 weeks):** audio, captions, pipeline, SwiftUI windows,
-   settings and updates, porting the existing tests as the spec.
-4. **Packaging (≤1 week):** the slimmer Python, `xcodebuild`, signing.
+- Operator window: caption panes with the paused overlays, the Caption /
+  Translate / Voice switches, device pickers, the voice library, timers,
+  verse banners, model updates.
+- Audience window: full-screen captions on a second display.
 
-## Decisions needed
+### 5. Packaging (about 1 week)
 
-- Same as before: phone listeners (keep a viewer server or not), and the
-  minimum macOS version (14 with MLX Swift alone; 15 if `speech-swift` is used).
-- MADLAD: bf16 for best quality (~21 GB), or int8 if the comparison shows no
-  loss?
-- Is it worth keeping a Python worker for a model once Swift has it, as a
-  fallback?
+`xcodebuild` for the app, the existing python-build-standalone step for the
+Python engines (MLX only, much smaller without PyTorch), and signing and
+notarizing as today.
+
+### 6. Moving engines to Swift (ongoing, one model at a time)
+
+A Python engine is replaced when a Swift engine for the same model:
+
+1. gives the same output on the reference set (the same words for captions,
+   the same translations, voice that sounds the same for the same voice and
+   reference clip),
+2. is at least as fast, and
+3. has run the full pipeline for a real service without problems.
+
+Then the Python engine is deleted. When none are left, the bundled Python and
+the worker protocol go too.
+
+Candidates, most likely first: Qwen3-TTS (two Swift ports exist), then
+GigaAM-v4 (when a Swift port appears, or we write one from the v3 Swift code).
+
+## Rough total
+
+Steps 1–5: about 2–3 months. Step 6 follows as Swift versions become good
+enough.
+
+## Still open
+
+- Minimum macOS version: 14 with MLX Swift alone, 15 if `speech-swift` is
+  used.
+- MADLAD's starting engine: decided by the bf16 spike in step 2.
+- Where exactly the line falls for model-specific voice logic: step 1.

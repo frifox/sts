@@ -51,6 +51,10 @@ GitHub. Use it as a reference, or ask its author, before copying code.
 
 ## The HTTP question
 
+Decided 2026-12-06: no phone listeners and no browser microphone; listening
+may come back later as a dedicated app or a bare output-streaming server. See
+the plan in [hybrid-swift-python.md](hybrid-swift-python.md).
+
 Today the app serves its caption page over HTTP/HTTPS, and it does three jobs:
 
 1. **Operator console:** toggles, devices, voices, timers, model updates. A
