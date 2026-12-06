@@ -199,6 +199,14 @@ def _device_by_name(name: str | None, kind: str, index: int | None) -> int | Non
     return None
 
 
+def _device_index(name: str, kind: str) -> int:
+    """`name`'s index in the device list just re-read; raises if it's not there."""
+    for i, device in enumerate(sd.query_devices()):
+        if device["name"] == name and device[f"max_{kind}_channels"] > 0:
+            return i
+    raise RuntimeError(f"the {kind} device {name!r} isn't connected anymore")
+
+
 class Pipeline:
     # Bumped by _reset(). ASR, translation, and TTS each note it before a
     # slow call and drop their result if it changed meanwhile - so text or
@@ -1156,24 +1164,25 @@ class Pipeline:
             output_changed = new_output != audio.output_device or not audio.output_enabled
         with self._device_lock:
             try:
-                from sts.audio.devices import check_input, check_output
-
-                if input_changed and new_input != "off":
-                    check_input(new_input, audio.sample_rate, audio.channels)
-                if output_changed and new_output != "off":
-                    check_output(new_output, 24_000)
-                if input_changed:
-                    if new_input == "off":
-                        self.capture.switch_to_none()
-                    else:
-                        self.capture.switch_to_alsa(new_input)
-                if output_changed:
-                    if new_output == "off":
-                        audio.output_enabled = False
-                    else:
-                        audio.output_device = new_output
-                        audio.output_enabled = True
-                    self.playback.stop()  # the output stream reopens on the new device (if any) with the next clip
+                try:
+                    self._apply_devices(new_input, new_output, input_changed, output_changed)
+                except sd.PortAudioError as exc:
+                    # Typically a USB device unplugged and plugged back in: PortAudio
+                    # still lists it as it was before (see _restart_portaudio), so it
+                    # won't open. Restart it - what Rescan does - and try once more,
+                    # finding the picked devices by name in the fresh list.
+                    print(f"[audio] couldn't open the selected device ({exc}); rescanning the audio devices "
+                          "and trying again")
+                    input_name = _device_name(new_input, "input") if isinstance(new_input, int) else None
+                    output_name = _device_name(new_output, "output") if isinstance(new_output, int) else None
+                    self._restart_portaudio()
+                    if input_name is not None:
+                        new_input = _device_index(input_name, "input")
+                    if output_name is not None:
+                        new_output = _device_index(output_name, "output")
+                    input_changed = input_changed or new_input is not ...
+                    output_changed = output_changed or new_output is not ...
+                    self._apply_devices(new_input, new_output, input_changed, output_changed)
             except Exception as exc:
                 print(f"[audio] couldn't apply the selected devices: {exc}")
                 self._broadcast_devices(error=f"Couldn't use that device: {exc}")
@@ -1197,6 +1206,55 @@ class Pipeline:
             self._broadcast_devices(applied=True)
         self._broadcast_status()  # audio.source may have just changed too
 
+    def _apply_devices(self, new_input, new_output, input_changed: bool, output_changed: bool) -> None:
+        """Switches to the picked devices (see _handle_device_action); raises if one won't open."""
+        from sts.audio.devices import check_input, check_output
+
+        audio = self.cfg.audio
+        if input_changed and new_input != "off":
+            check_input(new_input, audio.sample_rate, audio.channels)
+        if output_changed and new_output != "off":
+            check_output(new_output, 24_000)
+        if input_changed:
+            if new_input == "off":
+                self.capture.switch_to_none()
+            else:
+                self.capture.switch_to_alsa(new_input)
+        if output_changed:
+            if new_output == "off":
+                audio.output_enabled = False
+            else:
+                audio.output_device = new_output
+                audio.output_enabled = True
+            self.playback.stop()  # the output stream reopens on the new device (if any) with the next clip
+
+    def _restart_portaudio(self) -> None:
+        """Restarts PortAudio, so it lists the machine's audio devices afresh:
+        it reads them once, when it starts, and keeps using that list - a
+        device plugged in (or unplugged and plugged back in) since isn't
+        there as it is now, and won't open. Closes every audio stream first
+        (the output waits for the clip playing to finish); the devices in
+        use are found again by name, since their numbers can change, and one
+        that's gone falls back to the system default. Call with _device_lock
+        held."""
+        audio = self.cfg.audio
+        input_name = _device_name(audio.input_device, "input")
+        output_name = _device_name(audio.output_device, "output")
+        self.capture.stop()
+        try:
+            self.playback.while_idle(reinitialize_audio_system)
+        except Exception as exc:
+            print(f"[audio] couldn't rescan the audio devices: {exc!r}")
+        audio.input_device = _device_by_name(input_name, "input", audio.input_device)
+        audio.output_device = _device_by_name(output_name, "output", audio.output_device)
+        if audio.source == "alsa":
+            try:
+                self.capture.start()
+            except Exception as exc:
+                print(f"[audio] input device didn't reopen after the rescan ({exc}); using the system default")
+                audio.input_device = None
+                self.capture.start()
+
     def _rescan_audio_devices(self) -> None:
         """The page's refresh button: finds audio devices plugged in (or
         removed) since start-up. PortAudio only lists the machine's devices
@@ -1206,22 +1264,7 @@ class Pipeline:
         One that's gone falls back to the system default."""
         with self._device_lock:
             audio = self.cfg.audio
-            input_name = _device_name(audio.input_device, "input")
-            output_name = _device_name(audio.output_device, "output")
-            self.capture.stop()
-            try:
-                self.playback.while_idle(reinitialize_audio_system)
-            except Exception as exc:
-                print(f"[audio] couldn't rescan the audio devices: {exc!r}")
-            audio.input_device = _device_by_name(input_name, "input", audio.input_device)
-            audio.output_device = _device_by_name(output_name, "output", audio.output_device)
-            if audio.source == "alsa":
-                try:
-                    self.capture.start()
-                except Exception as exc:
-                    print(f"[audio] input device didn't reopen after the rescan ({exc}); using the system default")
-                    audio.input_device = None
-                    self.capture.start()
+            self._restart_portaudio()
             if self._persistent_config is not None:
                 for key, device, on in (("input_device", audio.input_device, audio.source != "none"),
                                         ("output_device", audio.output_device, audio.output_enabled)):

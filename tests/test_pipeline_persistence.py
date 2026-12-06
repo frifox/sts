@@ -24,7 +24,7 @@ class _Broadcaster:
         pass
 
     def broadcast_devices(self, message):
-        pass
+        self.messages = [*getattr(self, "messages", []), message]
 
     def broadcast_library(self, speakers):
         pass
@@ -304,3 +304,67 @@ def test_show_unfinished_captions_is_saved_and_sent_in_the_status(tmp_path):
     p._execute_control({"action": "show_unfinished", "on": True})
     assert pc.get("show_unfinished") == "1"
     assert p.broadcaster.status["show_unfinished"] is True
+
+
+def _replugged_usb(monkeypatch, comes_back=True):
+    """An input device unplugged and plugged back in: PortAudio's stale list
+    still has it at index 3, where it won't open; after a restart it's back,
+    at index 4."""
+    import sounddevice as sd
+
+    state = {"restarted": False, "opened": []}
+    stale = [{"name": "Built-in", "max_input_channels": 1, "max_output_channels": 2}] * 3 + [
+        {"name": "USB Audio", "max_input_channels": 2, "max_output_channels": 2}]
+    fresh = [{"name": "Built-in", "max_input_channels": 1, "max_output_channels": 2}] * 4 + (
+        [{"name": "USB Audio", "max_input_channels": 2, "max_output_channels": 2}] if comes_back else [])
+
+    def query_devices(device=None, kind=None):
+        devices = fresh if state["restarted"] else stale
+        if device is None:
+            return devices
+        return {**devices[device], "index": device, "default_samplerate": 16_000.0}
+
+    class Stream(_StubStream):
+        def __init__(self, **kwargs):
+            self.device = kwargs["device"]
+
+        def start(self):
+            if not state["restarted"]:
+                raise sd.PortAudioError("Error starting stream: Internal PortAudio error", -9986)
+            state["opened"].append(self.device)
+
+        def close(self, ignore_errors=True):
+            pass
+
+    monkeypatch.setattr("sts.audio.devices.check_input", lambda *a, **k: None)
+    monkeypatch.setattr("sts.audio.capture.sd.InputStream", Stream)
+    monkeypatch.setattr("sts.audio.capture.sd.check_input_settings", lambda **kw: None)
+    monkeypatch.setattr("sts.audio.capture.sd.query_devices", query_devices)
+    monkeypatch.setattr("sts.pipeline.sd.query_devices", query_devices)
+    return state
+
+
+def test_a_replugged_device_that_wont_open_is_found_again_after_restarting_portaudio(tmp_path, monkeypatch):
+    state = _replugged_usb(monkeypatch)
+    pc = PersistentConfig(str(tmp_path / "sts.db"))
+    p = _device_pipeline(pc)
+    p._restart_portaudio = lambda: state.update(restarted=True)
+
+    p._handle_device_action("set_audio_devices", {"input": "3"})
+
+    assert state["opened"] == [4]  # the same device, by name, at its new index
+    assert p.cfg.audio.input_device == 4
+    assert pc.get("input_device") == "4"
+    assert p.broadcaster.messages[-1].get("applied")
+
+
+def test_a_device_gone_after_the_restart_is_reported_not_swapped_for_the_default(tmp_path, monkeypatch):
+    state = _replugged_usb(monkeypatch, comes_back=False)
+    pc = PersistentConfig(str(tmp_path / "sts.db"))
+    p = _device_pipeline(pc)
+    p._restart_portaudio = lambda: state.update(restarted=True)
+
+    p._handle_device_action("set_audio_devices", {"input": "3"})
+
+    assert "isn't connected anymore" in p.broadcaster.messages[-1]["error"]
+    assert pc.get("input_device") is None
